@@ -14,7 +14,8 @@
     <Message Importance="high" Text="Unable to build using Visual Studio MSBuild, trying dotnet build .."
              Condition=" '$(MSBuildRuntimeType)' != 'Core' and '$(SharplinerVsBuild)' != 'true' " />
 
-    <Exec Command="dotnet build &quot;$(MSBuildProjectFullPath)&quot; /p:SharplinerVsBuild=true -c $(Configuration)"
+    <!-- Do not reuse build servers: the publisher loads output assemblies that must be released after this build. -->
+    <Exec Command="dotnet build &quot;$(MSBuildProjectFullPath)&quot; --disable-build-servers /nr:false /p:SharplinerVsBuild=true -c &quot;$(Configuration)&quot;"
           Condition=" '$(MSBuildRuntimeType)' != 'Core' and '$(SharplinerVsBuild)' != 'true' " />
 
     <PublishDefinitions Assembly="$(_AssemblyToSearch)" FailIfChanged="$(_FailIfChanged)" Condition="'$(MSBuildRuntimeType)' == 'Core'" />
