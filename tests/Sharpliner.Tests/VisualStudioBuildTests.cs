@@ -89,6 +89,19 @@ public class VisualStudioBuildTests
         // A developer's node-reuse setting must not hide a regression in the nested command.
         startInfo.Environment.Remove("MSBUILDDISABLENODEREUSE");
         startInfo.Environment.Remove("MSBUILD_EXE_PATH");
+        startInfo.Environment.Remove("MSBuildSDKsPath");
+        startInfo.Environment.Remove("DOTNET_MSBUILD_SDK_RESOLVER_SDKS_DIR");
+        startInfo.Environment.Remove("DOTNET_MSBUILD_SDK_RESOLVER_SDKS_VER");
+        // setup-dotnet installs SDKs outside Program Files on hosted Windows runners.
+        // Give Visual Studio's resolver the same CLI installation used by the nested build.
+        var dotnet = (startInfo.Environment["PATH"] ?? "")
+            .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+            .Select(path => Path.Combine(path.Trim('"'), "dotnet.exe"))
+            .FirstOrDefault(File.Exists);
+        Assert.NotNull(dotnet);
+        startInfo.Environment["DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR"] = Path.GetDirectoryName(dotnet)!;
+        // The fixture uses no workloads; older VS resolvers may not understand a preview SDK's workload locators.
+        startInfo.Environment["MSBuildEnableWorkloadResolver"] = "false";
         // Isolate NuGet configuration; the fixture has no package dependencies.
         startInfo.Environment["APPDATA"] = Path.Combine(directory, "appdata");
         Directory.CreateDirectory(startInfo.Environment["APPDATA"]!);
@@ -133,11 +146,14 @@ public sealed class VisualStudioFactAttribute : FactAttribute
             UseShellExecute = false,
             RedirectStandardOutput = true,
             CreateNoWindow = true,
-            Arguments = "-latest -prerelease -products * -requires Microsoft.Component.MSBuild -find MSBuild\\**\\Bin\\MSBuild.exe",
+            Arguments = "-latest -prerelease -products * -requires Microsoft.Component.MSBuild -find MSBuild\\**\\MSBuild.exe",
         };
         using var process = Process.Start(startInfo)!;
         var output = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
-        return output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(File.Exists);
+        var candidates = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Where(File.Exists).ToArray();
+        // Match the x64 SDK installed by setup-dotnet, rather than selecting x86 MSBuild first.
+        return candidates.FirstOrDefault(path => path.Contains("\\amd64\\", StringComparison.OrdinalIgnoreCase))
+            ?? candidates.FirstOrDefault();
     }
 }
