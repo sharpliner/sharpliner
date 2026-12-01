@@ -35,4 +35,9 @@
              Link="AzureDevOps\TestPipeline.cs" />
   </ItemGroup>
 
+  <ItemGroup>
+    <None Include="..\..\src\Sharpliner\build\Sharpliner.targets"
+          Link="BuildIntegration\Sharpliner.targets"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>

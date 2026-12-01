@@ -1,0 +1,143 @@
+using System.Diagnostics;
+using System.Runtime.Versioning;
+using System.Reflection;
+using System.Xml.Linq;
+
+namespace Sharpliner.Tests;
+
+public class VisualStudioBuildTests
+{
+    [VisualStudioFact]
+    public async Task TwoConsecutiveRebuildsReleaseOutputAssemblies()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "Sharpliner build tests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            var version = new FrameworkName(typeof(VisualStudioBuildTests).Assembly.GetCustomAttribute<TargetFrameworkAttribute>()!.FrameworkName).Version;
+            var framework = $"net{version.Major}.{version.Minor}";
+            var dependencies = new[] { "Sharpliner.dll", "Sharpliner.Core.dll", "OneOf.dll", "YamlDotNet.dll" };
+            var assemblyDirectory = Path.GetDirectoryName(typeof(PublishDefinitions).Assembly.Location)!;
+            var project = Path.Combine(directory, "BuildProbe.csproj");
+
+            // Consume the freshly built libraries and the real package target without downloading a package.
+            new XDocument(new XElement("Project", new XAttribute("Sdk", "Microsoft.NET.Sdk"),
+                new XElement("PropertyGroup",
+                    new XElement("TargetFramework", framework),
+                    new XElement("RestoreConfigFile", Path.Combine(directory, "NuGet.Config"))),
+                new XElement("ItemGroup", dependencies.Select(name =>
+                    new XElement("Reference", new XAttribute("Include", Path.Combine(assemblyDirectory, name))))),
+                new XElement("UsingTask", new XAttribute("TaskName", "Sharpliner.PublishDefinitions"),
+                    new XAttribute("AssemblyFile", typeof(PublishDefinitions).Assembly.Location)),
+                new XElement("Import", new XAttribute("Project",
+                    Path.Combine(AppContext.BaseDirectory, "BuildIntegration", "Sharpliner.targets")))))
+                .Save(project);
+            await File.WriteAllTextAsync(Path.Combine(directory, "Directory.Build.props"), "<Project />");
+            await File.WriteAllTextAsync(Path.Combine(directory, "Directory.Build.targets"), "<Project />");
+            await File.WriteAllTextAsync(Path.Combine(directory, "NuGet.Config"),
+                "<configuration><packageSources><clear /></packageSources></configuration>");
+            await File.WriteAllTextAsync(Path.Combine(directory, "Pipeline.cs"), """
+                using Sharpliner;
+                using Sharpliner.AzureDevOps;
+
+                public class BuildProbePipeline : PipelineDefinition
+                {
+                    public override string TargetFile => "pipeline.yml";
+                    public override TargetPathType TargetPathType => TargetPathType.RelativeToCurrentDir;
+                    public override Pipeline Pipeline => new();
+                }
+                """);
+
+            await Run("dotnet", directory, "restore", project);
+            for (var rebuild = 1; rebuild <= 2; rebuild++)
+            {
+                var yaml = Path.Combine(directory, "pipeline.yml");
+                if (File.Exists(yaml))
+                    File.Delete(yaml);
+
+                // Use .NET Framework MSBuild to exercise the nested dotnet-build path.
+                var output = await Run(VisualStudioFactAttribute.FindMSBuild()!, directory,
+                    project, "/t:Rebuild", "/nr:false", "/v:minimal", "/nologo");
+                Assert.Contains("trying dotnet build", output);
+                Assert.True(File.Exists(yaml), $"Rebuild {rebuild} did not generate YAML.\n{output}");
+                foreach (var name in dependencies.Prepend("BuildProbe.dll"))
+                {
+                    var path = Path.Combine(directory, "bin", "Debug", framework, name);
+                    // Exclusive access detects lingering assembly locks immediately.
+                    using var stream = File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                }
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    private static async Task<string> Run(string executable, string directory, params string[] arguments)
+    {
+        var startInfo = new ProcessStartInfo(executable)
+        {
+            WorkingDirectory = directory,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true,
+        };
+        foreach (var argument in arguments)
+            startInfo.ArgumentList.Add(argument);
+        // A developer's node-reuse setting must not hide a regression in the nested command.
+        startInfo.Environment.Remove("MSBUILDDISABLENODEREUSE");
+        startInfo.Environment.Remove("MSBUILD_EXE_PATH");
+        // Isolate NuGet configuration; the fixture has no package dependencies.
+        startInfo.Environment["APPDATA"] = Path.Combine(directory, "appdata");
+        Directory.CreateDirectory(startInfo.Environment["APPDATA"]!);
+        using var process = Process.Start(startInfo)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            await process.WaitForExitAsync();
+            throw new TimeoutException($"{executable} exceeded the two-minute build timeout.");
+        }
+        var output = await stdout + Environment.NewLine + await stderr;
+        Assert.True(process.ExitCode == 0, $"{executable} exited with code {process.ExitCode}.\n{output}");
+        return output;
+    }
+}
+
+public sealed class VisualStudioFactAttribute : FactAttribute
+{
+    public VisualStudioFactAttribute()
+    {
+        if (!OperatingSystem.IsWindows())
+            Skip = "Requires Windows and Visual Studio MSBuild (.NET Framework).";
+        else if (FindMSBuild() is null)
+            Skip = "Visual Studio MSBuild is not installed.";
+    }
+
+    internal static string? FindMSBuild()
+    {
+        var vswhere = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            "Microsoft Visual Studio", "Installer", "vswhere.exe");
+        if (!File.Exists(vswhere))
+            return null;
+        var startInfo = new ProcessStartInfo(vswhere)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            CreateNoWindow = true,
+            Arguments = "-latest -prerelease -products * -requires Microsoft.Component.MSBuild -find MSBuild\\**\\Bin\\MSBuild.exe",
+        };
+        using var process = Process.Start(startInfo)!;
+        var output = process.StandardOutput.ReadToEnd();
+        process.WaitForExit();
+        return output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).FirstOrDefault(File.Exists);
+    }
+}
