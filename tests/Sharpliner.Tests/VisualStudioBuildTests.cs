@@ -48,7 +48,15 @@ public class VisualStudioBuildTests
                 }
                 """);
 
-            await Run("dotnet", directory, "restore", project);
+            // Ask the CLI which SDK it actually selected, rather than relying on VS 2022's
+            // native resolver to discover a hosted-toolcache preview installation.
+            var sdkInfo = await Run("dotnet", directory, null, "--info");
+            var basePathLine = sdkInfo.Split('\n').FirstOrDefault(line => line.TrimStart().StartsWith("Base Path:", StringComparison.Ordinal));
+            Assert.True(basePathLine is not null, $"dotnet --info did not report an SDK base path.\n{sdkInfo}");
+            var sdkDirectory = basePathLine![(basePathLine.IndexOf(':') + 1)..].Trim();
+            Assert.True(Directory.Exists(Path.Combine(sdkDirectory, "Sdks", "Microsoft.NET.Sdk", "Sdk")),
+                $"The selected SDK does not contain Microsoft.NET.Sdk: {sdkDirectory}");
+            await Run("dotnet", directory, sdkDirectory, "restore", project);
             for (var rebuild = 1; rebuild <= 2; rebuild++)
             {
                 var yaml = Path.Combine(directory, "pipeline.yml");
@@ -56,7 +64,7 @@ public class VisualStudioBuildTests
                     File.Delete(yaml);
 
                 // Use .NET Framework MSBuild to exercise the nested dotnet-build path.
-                var output = await Run(VisualStudioFactAttribute.FindMSBuild()!, directory,
+                var output = await Run(VisualStudioFactAttribute.FindMSBuild()!, directory, sdkDirectory,
                     project, "/t:Rebuild", "/nr:false", "/v:minimal", "/nologo");
                 Assert.Contains("trying dotnet build", output);
                 Assert.True(File.Exists(yaml), $"Rebuild {rebuild} did not generate YAML.\n{output}");
@@ -74,7 +82,7 @@ public class VisualStudioBuildTests
         }
     }
 
-    private static async Task<string> Run(string executable, string directory, params string[] arguments)
+    private static async Task<string> Run(string executable, string directory, string? sdkDirectory, params string[] arguments)
     {
         var startInfo = new ProcessStartInfo(executable)
         {
@@ -92,6 +100,14 @@ public class VisualStudioBuildTests
         startInfo.Environment.Remove("MSBuildSDKsPath");
         startInfo.Environment.Remove("DOTNET_MSBUILD_SDK_RESOLVER_SDKS_DIR");
         startInfo.Environment.Remove("DOTNET_MSBUILD_SDK_RESOLVER_SDKS_VER");
+        startInfo.Environment["DOTNET_CLI_UI_LANGUAGE"] = "en-US";
+        if (sdkDirectory is not null)
+        {
+            var sdksPath = Path.Combine(sdkDirectory, "Sdks");
+            startInfo.Environment["MSBuildSDKsPath"] = sdksPath;
+            startInfo.Environment["DOTNET_MSBUILD_SDK_RESOLVER_SDKS_DIR"] = sdkDirectory;
+            startInfo.Environment["DOTNET_MSBUILD_SDK_RESOLVER_SDKS_VER"] = Path.GetFileName(Path.TrimEndingDirectorySeparator(sdkDirectory));
+        }
         // setup-dotnet installs SDKs outside Program Files on hosted Windows runners.
         // Give Visual Studio's resolver the same CLI installation used by the nested build.
         var dotnet = (startInfo.Environment["PATH"] ?? "")
