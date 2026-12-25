@@ -11,7 +11,7 @@
     inputs:
       azureSubscription: connectedServiceNameARM
       ScriptType: InlineScript
-      Inline: |+
+      Inline: |
         Set-ErrorActionPreference Stop
         Write-Host "Lorem ipsum dolor sit amet"
 
@@ -19,7 +19,7 @@
     inputs:
       azureSubscription: connectedServiceNameARM
       ScriptType: InlineScript
-      Inline: |+
+      Inline: |
         Set-ErrorActionPreference Stop
         Write-Host "Lorem ipsum dolor sit amet"
 
